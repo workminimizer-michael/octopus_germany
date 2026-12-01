@@ -275,6 +275,102 @@ class OctopusAverageElectricityPriceSensor(SensorEntity):
         self.async_write_ha_state()
 
 
+LAST_MONTH_SENSORS = {
+    "consumption": {
+        "name": "Electricity Consumption Last Month",
+        "value": "consumption_kwh",
+        "unit": "kWh",
+        "device_class": SensorDeviceClass.ENERGY,
+        "precision": 1,
+        "icon": "mdi:lightning-bolt",
+        "attributes": (
+            "month",
+            "first_day",
+            "last_day",
+            "consumption_hours",
+            "expected_hours",
+            "consumption_coverage_percent",
+            "consumption_complete",
+        ),
+    },
+    "cost": {
+        "name": "Electricity Cost Last Month",
+        "value": "cost_eur",
+        "unit": "€",
+        "device_class": SensorDeviceClass.MONETARY,
+        "precision": 2,
+        "icon": "mdi:cash",
+        "attributes": (
+            "month",
+            "first_day",
+            "last_day",
+            "priced_consumption_kwh",
+            "effective_price_eur_per_kwh",
+            "cost_hours",
+            "expected_hours",
+            "cost_coverage_percent",
+            "cost_complete",
+        ),
+    },
+}
+
+
+class OctopusLastMonthElectricitySensor(SensorEntity):
+    """Electricity consumption or gross cost of the previous calendar month."""
+
+    _attr_has_entity_name = False
+    _attr_should_poll = False
+
+    def __init__(
+        self, account_number: str, reconciler: StatisticsReconciler, kind: str
+    ) -> None:
+        """Initialize the last-month sensor."""
+        self._account_number = account_number
+        self._reconciler = reconciler
+        self._spec = LAST_MONTH_SENSORS[kind]
+        name = self._spec["name"]
+        self._attr_name = f"Octopus {account_number} {name}"
+        self._attr_unique_id = f"octopus_{account_number}_electricity_{kind}_last_month"
+        self._attr_native_unit_of_measurement = self._spec["unit"]
+        self._attr_device_class = self._spec["device_class"]
+        self._attr_suggested_display_precision = self._spec["precision"]
+        self._attr_icon = self._spec["icon"]
+
+    def _summary(self) -> dict[str, Any]:
+        return (
+            self._reconciler.price_summaries.get(self._account_number, {}).get(
+                "last_month"
+            )
+            or {}
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        """Return last month's total."""
+        return self._summary().get(self._spec["value"])
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the period and the recorder data coverage."""
+        summary = self._summary()
+        return {key: summary[key] for key in self._spec["attributes"] if key in summary}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device information."""
+        return get_account_device_info(self._account_number)
+
+    async def async_added_to_hass(self) -> None:
+        """Update whenever the reconciler publishes new summaries."""
+        self.async_on_remove(
+            self._reconciler.async_add_summary_listener(self._handle_summary_update)
+        )
+
+    @callback
+    def _handle_summary_update(self) -> None:
+        self.async_write_ha_state()
+
+
 def get_device_specific_device_info(
     coordinator_data: CoordinatorData,
     account_number: str,
@@ -405,6 +501,10 @@ async def async_setup_entry(
                 entities.extend(
                     OctopusAverageElectricityPriceSensor(acc_num, reconciler, period)
                     for period in AVERAGE_PRICE_PERIODS
+                )
+                entities.extend(
+                    OctopusLastMonthElectricitySensor(acc_num, reconciler, kind)
+                    for kind in LAST_MONTH_SENSORS
                 )
 
             # Create gas sensors if account has gas service

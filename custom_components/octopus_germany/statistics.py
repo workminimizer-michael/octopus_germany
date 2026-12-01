@@ -29,6 +29,8 @@ from .cost_statistics import (
     average_price_summaries,
     capture_quarter_prices,
     hourly_costs,
+    last_month_summary,
+    previous_month_bounds,
 )
 from .statistics_reconciliation import (
     complete_hours,
@@ -366,7 +368,7 @@ class StatisticsReconciler:
                     unit_class=None,
                     units=None,
                 )
-        self.price_summaries[account_num] = average_price_summaries(
+        summaries = average_price_summaries(
             intervals,
             conflicts,
             prices,
@@ -374,6 +376,16 @@ class StatisticsReconciler:
             self.hass.config.time_zone,
             now,
         )
+        try:
+            summaries["last_month"] = await self._async_last_month_summary(
+                safe_account, now
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Keep the average prices current even if the recorder read fails.
+            _LOGGER.exception("Octopus %s last-month summary failed", account_num)
+        self.price_summaries[account_num] = summaries
         for listener in list(self._summary_listeners):
             listener()
         _LOGGER.info(
@@ -386,6 +398,28 @@ class StatisticsReconciler:
             counts["missing_price_hours"],
             counts["missing_standing_charge_hours"],
             len(prices),
+        )
+
+    async def _async_last_month_summary(
+        self, safe_account: str, now: datetime
+    ) -> dict[str, Any]:
+        """Read last month's hourly consumption and cost from the recorder."""
+        zone = self.hass.config.time_zone
+        start, end, _, _ = previous_month_bounds(now, zone)
+        consumption_id = f"{DOMAIN}:electricity_{safe_account}_consumption"
+        cost_id = f"{DOMAIN}:electricity_{safe_account}_cost"
+        history = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start,
+            end,
+            {consumption_id, cost_id},
+            "hour",
+            {"energy": "kWh"},
+            {"change"},
+        )
+        return last_month_summary(
+            history.get(consumption_id, []), history.get(cost_id, []), now, zone
         )
 
     async def _async_replay_pending_statistics(

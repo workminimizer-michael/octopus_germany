@@ -29,9 +29,12 @@ from custom_components.octopus_germany.cost_statistics import (
     average_price_summaries,
     capture_quarter_prices,
     hourly_costs,
+    last_month_summary,
+    previous_month_bounds,
 )
 from custom_components.octopus_germany.sensor import (
     OctopusAverageElectricityPriceSensor,
+    OctopusLastMonthElectricitySensor,
 )
 
 AT = datetime(2026, 10, 18, 0, tzinfo=UTC)  # 02:00 local, regular 24-hour day
@@ -282,7 +285,7 @@ class CostImporterTests(unittest.IsolatedAsyncioTestCase):
         await self.importer.async_run(NOW)
         listener.assert_called_once()
         summaries = self.importer.price_summaries["A-TEST"]
-        self.assertEqual(set(summaries), {"yesterday", "last_30_days"})
+        self.assertEqual(set(summaries), {"yesterday", "last_30_days", "last_month"})
         self.assertAlmostEqual(
             summaries["last_30_days"]["average_price_eur_per_kwh"], 0.06
         )
@@ -396,6 +399,90 @@ class AveragePriceSensorTests(unittest.TestCase):
         reconciler.async_add_summary_listener.assert_called_once()
 
 
+class LastMonthSummaryTests(unittest.TestCase):
+    def test_previous_month_bounds_use_local_calendar_month(self):
+        # 00:30 local on 1 December is still November in UTC.
+        now = datetime(2026, 11, 30, 23, 30, tzinfo=UTC)
+        start, end, first, last = previous_month_bounds(now, "Europe/Berlin")
+        self.assertEqual(
+            (first.isoformat(), last.isoformat()), ("2026-11-01", "2026-11-30")
+        )
+        self.assertEqual(start, datetime(2026, 10, 31, 23, tzinfo=UTC))
+        self.assertEqual(end, datetime(2026, 11, 30, 23, tzinfo=UTC))
+
+    def test_expected_hours_follow_dst(self):
+        rows = []
+        march = last_month_summary(
+            rows, rows, datetime(2026, 4, 10, tzinfo=UTC), "Europe/Berlin"
+        )
+        october = last_month_summary(
+            rows, rows, datetime(2026, 11, 10, tzinfo=UTC), "Europe/Berlin"
+        )
+        self.assertEqual(march["expected_hours"], 743)
+        self.assertEqual(october["expected_hours"], 745)
+        self.assertIsNone(march["consumption_kwh"])
+        self.assertIsNone(march["cost_eur"])
+
+    def test_totals_coverage_and_effective_price(self):
+        hour = datetime(2026, 11, 2, 10, tzinfo=UTC)
+        consumption = [
+            {"start": hour.timestamp(), "change": 1.5},
+            {"start": (hour + timedelta(hours=1)).timestamp(), "change": 0.5},
+            {"start": (hour + timedelta(hours=2)).timestamp(), "change": None},
+        ]
+        cost = [{"start": hour.timestamp(), "change": 0.45}]
+        result = last_month_summary(
+            consumption, cost, datetime(2026, 12, 1, 8, tzinfo=UTC), "Europe/Berlin"
+        )
+        self.assertEqual(result["month"], "2026-11")
+        self.assertAlmostEqual(result["consumption_kwh"], 2.0)
+        self.assertAlmostEqual(result["cost_eur"], 0.45)
+        self.assertAlmostEqual(result["priced_consumption_kwh"], 1.5)
+        self.assertAlmostEqual(result["effective_price_eur_per_kwh"], 0.3)
+        self.assertEqual(result["consumption_hours"], 2)
+        self.assertEqual(result["cost_hours"], 1)
+        self.assertEqual(result["expected_hours"], 720)
+        self.assertFalse(result["cost_complete"])
+
+
+class LastMonthSensorTests(unittest.TestCase):
+    def test_sensors_read_last_month_summary(self):
+        reconciler = types.SimpleNamespace(
+            price_summaries={},
+            async_add_summary_listener=MagicMock(return_value=MagicMock()),
+        )
+        consumption = OctopusLastMonthElectricitySensor(
+            "A-TEST", reconciler, "consumption"
+        )
+        cost = OctopusLastMonthElectricitySensor("A-TEST", reconciler, "cost")
+        self.assertIsNone(consumption.native_value)
+        self.assertEqual(cost.unique_id, "octopus_A-TEST_electricity_cost_last_month")
+        reconciler.price_summaries["A-TEST"] = {
+            "last_month": {
+                "month": "2026-11",
+                "consumption_kwh": 250.5,
+                "cost_eur": 80.12,
+                "effective_price_eur_per_kwh": 0.32,
+                "consumption_complete": True,
+                "cost_complete": False,
+            }
+        }
+        self.assertEqual(consumption.native_value, 250.5)
+        self.assertEqual(cost.native_value, 80.12)
+        self.assertEqual(
+            consumption.extra_state_attributes,
+            {"month": "2026-11", "consumption_complete": True},
+        )
+        self.assertEqual(
+            cost.extra_state_attributes,
+            {
+                "month": "2026-11",
+                "effective_price_eur_per_kwh": 0.32,
+                "cost_complete": False,
+            },
+        )
+
+
 class RealRecorderCostTests(unittest.IsolatedAsyncioTestCase):
     async def test_cost_statistic_round_trips_through_real_recorder(self):
         with tempfile.TemporaryDirectory(prefix="octopus-cost-test-") as directory:
@@ -456,6 +543,15 @@ class RealRecorderCostTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertAlmostEqual(rows[0]["state"], 0.11)
                 self.assertAlmostEqual(rows[0]["sum"], 0.11)
+                # One month later, October is "last month" and read back from
+                # the recorder's long-term statistics.
+                await importer.async_run(datetime(2026, 11, 5, 12, tzinfo=UTC))
+                summary = importer.price_summaries["A-TEST"]["last_month"]
+                self.assertEqual(summary["month"], "2026-10")
+                self.assertAlmostEqual(summary["consumption_kwh"], 1.0)
+                self.assertAlmostEqual(summary["cost_eur"], 0.11)
+                self.assertEqual(summary["cost_hours"], 1)
+                self.assertEqual(summary["expected_hours"], 745)
             finally:
                 await hass.async_stop()
 

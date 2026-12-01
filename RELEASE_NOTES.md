@@ -1,5 +1,24 @@
 # Release Notes
 
+## Version 0.0.212 (2026-12-01)
+
+### Features
+
+- New sensors `Electricity Consumption Last Month` (kWh) and
+  `Electricity Cost Last Month` (€) for the previous local calendar month.
+  Both are summed from the hourly long-term statistics
+  `octopus_germany:electricity_<account>_consumption` and
+  `octopus_germany:electricity_<account>_cost`, so the values stay
+  available for the whole following month.
+- Attributes: `month`, `first_day`, `last_day`, hour coverage
+  (`*_hours`, `expected_hours`, `*_coverage_percent`, `*_complete`) and, on
+  the cost sensor, `priced_consumption_kwh` and
+  `effective_price_eur_per_kwh` (cost incl. standing charge per priced kWh).
+- The cost only includes hours with a captured quarter-hour price, i.e. from
+  the installation of 0.0.210 onward; check `cost_complete` before comparing
+  it to the bill.
+- The sensors update after every statistics reconciliation run.
+
 ## Version 0.0.211 (2026-11-15)
 
 ### Features

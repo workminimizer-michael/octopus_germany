@@ -230,3 +230,75 @@ def average_price_summaries(  # noqa: PLR0913
             *args, yesterday - timedelta(days=days - 1), yesterday
         ),
     }
+
+
+def previous_month_bounds(
+    now: datetime, timezone: str
+) -> tuple[datetime, datetime, date, date]:
+    """Return the previous local calendar month as a UTC range plus its days."""
+    zone = ZoneInfo(timezone)
+    first_this_month = now.astimezone(zone).date().replace(day=1)
+    last_day = first_this_month - timedelta(days=1)
+    first_day = last_day.replace(day=1)
+    start = datetime.combine(first_day, time.min, zone).astimezone(UTC)
+    end = datetime.combine(first_this_month, time.min, zone).astimezone(UTC)
+    return start, end, first_day, last_day
+
+
+def _hourly_changes(rows: Sequence[Mapping[str, Any]]) -> dict[float, Decimal]:
+    """Map hour start timestamps to the recorder ``change`` of that hour."""
+    result: dict[float, Decimal] = {}
+    for row in rows:
+        change = row.get("change")
+        start = row.get("start")
+        if change is None or start is None:
+            continue
+        if isinstance(start, datetime):
+            start = start.timestamp()
+        result[float(start)] = Decimal(str(change))
+    return result
+
+
+def last_month_summary(
+    consumption_rows: Sequence[Mapping[str, Any]],
+    cost_rows: Sequence[Mapping[str, Any]],
+    now: datetime,
+    timezone: str,
+) -> dict[str, Any]:
+    """
+    Summarise consumption and cost of the previous local calendar month.
+
+    Rows are hourly long-term statistics with a ``change`` value. Consumption
+    and cost cover only the hours present in the recorder, so coverage is
+    reported next to the totals. The effective price relates the cost to the
+    consumption of the hours that have a cost.
+    """
+    start, end, first_day, last_day = previous_month_bounds(now, timezone)
+    consumption = _hourly_changes(consumption_rows)
+    cost = _hourly_changes(cost_rows)
+    expected_hours = int((end - start) / _HOUR)
+    consumption_kwh = sum(consumption.values(), Decimal(0))
+    cost_eur = sum(cost.values(), Decimal(0))
+    priced_kwh = sum(
+        (kwh for hour, kwh in consumption.items() if hour in cost), Decimal(0)
+    )
+    return {
+        "month": first_day.strftime("%Y-%m"),
+        "first_day": first_day.isoformat(),
+        "last_day": last_day.isoformat(),
+        "consumption_kwh": round(float(consumption_kwh), 3) if consumption else None,
+        "cost_eur": round(float(cost_eur), 2) if cost else None,
+        "priced_consumption_kwh": round(float(priced_kwh), 3),
+        "effective_price_eur_per_kwh": (
+            round(float(cost_eur / priced_kwh), 6) if priced_kwh else None
+        ),
+        "consumption_hours": len(consumption),
+        "cost_hours": len(cost),
+        "expected_hours": expected_hours,
+        "consumption_coverage_percent": round(
+            100 * len(consumption) / expected_hours, 1
+        ),
+        "cost_coverage_percent": round(100 * len(cost) / expected_hours, 1),
+        "consumption_complete": len(consumption) >= expected_hours,
+        "cost_complete": len(cost) >= expected_hours,
+    }
